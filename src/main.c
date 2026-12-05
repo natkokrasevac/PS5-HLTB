@@ -70,8 +70,27 @@ typedef struct {
     const char *database_path;
     const char *hltb_database_path;
     int port;
+    int auto_browser;
+    int listen_fd;
+    int rebind_requested;
     uint32_t firmware_version;
 } context_t;
+
+#define PORT_CONFIG_PATH "/data/ps5_hltb.port"
+#define AUTO_BROWSER_CONFIG_PATH "/data/ps5_hltb.autobrowser"
+#define PORT_FALLBACK_MAX 20
+
+enum {
+    PORT_FREE = 0,
+    PORT_IS_HLTB = 1,
+    PORT_IN_USE_OTHER = 2
+};
+
+static int probe_port(int port);
+static int load_configured_port(void);
+static int save_configured_port(int port);
+static int load_auto_browser(void);
+static int save_auto_browser(int enabled);
 
 static void format_firmware(char *buffer, size_t size, uint32_t version) {
     unsigned int major = ((version >> 28) & 0xFu) * 10u + ((version >> 24) & 0xFu);
@@ -632,9 +651,104 @@ static void handle_backup_import(int fd, const server_request_t *req,
     free(json);
 }
 
+/* POST /api/config/port?port=<1024-65535> */
+static void handle_set_port(int fd, const server_request_t *req,
+                            context_t *ctx) {
+    char port_str[16] = {0};
+    char *end = NULL;
+    long new_port;
+    char resp[128];
+
+    if(strcmp(req->method, "POST") != 0) {
+        server_send(fd, 405, "text/plain", "Method not allowed", 18, 0);
+        return;
+    }
+    if(!req->has_custom_header) {
+        send_json_error(fd, 403, "Missing " PS5_HLTB_CSRF_HEADER " header.");
+        return;
+    }
+    if(param_get(req, "port", port_str, sizeof port_str) != 0 || !port_str[0]) {
+        send_json_error(fd, 400, "Missing port parameter.");
+        return;
+    }
+    new_port = strtol(port_str, &end, 10);
+    if(!end || *end != '\0' || new_port < 1024 || new_port > 65535) {
+        send_json_error(fd, 400, "Port must be between 1024 and 65535.");
+        return;
+    }
+    if((int)new_port == ctx->port) {
+        (void)save_configured_port((int)new_port);
+        snprintf(resp, sizeof resp, "{\"ok\":true,\"port\":%ld,\"changed\":false}", new_port);
+        server_send(fd, 200, "application/json; charset=utf-8", resp, strlen(resp), 0);
+        return;
+    }
+    if(probe_port((int)new_port) != PORT_FREE) {
+        send_json_error(fd, 400, "That port is already in use.");
+        return;
+    }
+    if(save_configured_port((int)new_port) != 0) {
+        send_json_error(fd, 500, "Failed to save port configuration.");
+        return;
+    }
+    if(shortcut_is_installed()) {
+        char sc_err[128] = {0};
+        (void)shortcut_install((int)new_port, res_app_icon, res_app_icon_size,
+                               sc_err, sizeof sc_err);
+    }
+
+    snprintf(resp, sizeof resp, "{\"ok\":true,\"port\":%ld,\"changed\":true}", new_port);
+    server_send(fd, 200, "application/json; charset=utf-8", resp, strlen(resp), 0);
+
+    ctx->port = (int)new_port;
+    ctx->rebind_requested = 1;
+    if(ctx->listen_fd >= 0) {
+        close(ctx->listen_fd);
+        ctx->listen_fd = -1;
+    }
+}
+
+/* POST /api/config/browser?auto=<0|1> */
+static void handle_set_auto_browser(int fd, const server_request_t *req,
+                                    context_t *ctx) {
+    char auto_str[8] = {0};
+    char resp[64];
+    int enabled = 1;
+
+    if(strcmp(req->method, "POST") != 0) {
+        server_send(fd, 405, "text/plain", "Method not allowed", 18, 0);
+        return;
+    }
+    if(!req->has_custom_header) {
+        send_json_error(fd, 403, "Missing " PS5_HLTB_CSRF_HEADER " header.");
+        return;
+    }
+    if(param_get(req, "auto", auto_str, sizeof auto_str) != 0 || !auto_str[0]) {
+        send_json_error(fd, 400, "Missing auto parameter.");
+        return;
+    }
+    enabled = strcmp(auto_str, "0") != 0 ? 1 : 0;
+    if(save_auto_browser(enabled) != 0) {
+        send_json_error(fd, 500, "Failed to save browser setting.");
+        return;
+    }
+    ctx->auto_browser = enabled;
+    snprintf(resp, sizeof resp, "{\"ok\":true,\"autoBrowser\":%s}",
+             enabled ? "true" : "false");
+    server_send(fd, 200, "application/json; charset=utf-8", resp, strlen(resp), 0);
+}
+
 static void handle_request(int fd, const server_request_t *req, void *user) {
-    const context_t *ctx = (const context_t *)user;
+    context_t *ctx = (context_t *)user;
     const char *path = req->path;
+
+    if(strcmp(path, "/api/config/port") == 0) {
+        handle_set_port(fd, req, ctx);
+        return;
+    }
+    if(strcmp(path, "/api/config/browser") == 0) {
+        handle_set_auto_browser(fd, req, ctx);
+        return;
+    }
 
     if(strcmp(path, "/api/backup/status") == 0) {
         handle_backup_status(fd, req, ctx);
@@ -730,10 +844,11 @@ static void handle_request(int fd, const server_request_t *req, void *user) {
         server_local_ip(ip, sizeof ip);
         format_firmware(firmware, sizeof firmware, ctx->firmware_version);
         snprintf(body, sizeof body,
-                 "{\"ip\":\"%s\",\"port\":%d,\"firmware\":\"%s\","
+                 "{\"ip\":\"%s\",\"port\":%d,\"autoBrowser\":%s,\"firmware\":\"%s\","
                  "\"version\":\"%s\",\"name\":\"%s\",\"tagline\":\"%s\","
                  "\"author\":\"%s\",\"repo\":\"%s\",\"csrf\":\"%s\"}",
-                 ip, ctx->port, firmware, PAYLOAD_VERSION, PS5_HLTB_APP_NAME,
+                 ip, ctx->port, ctx->auto_browser ? "true" : "false",
+                 firmware, PAYLOAD_VERSION, PS5_HLTB_APP_NAME,
                  PS5_HLTB_TAGLINE, PS5_HLTB_AUTHOR, PS5_HLTB_REPO_URL,
                  PS5_HLTB_CSRF_HEADER);
         server_send(fd, 200, "application/json; charset=utf-8", body,
@@ -811,7 +926,55 @@ static void launch_ps5_browser(int port) {
     (void)sceSystemServiceLaunchWebBrowser(url, NULL);
 }
 
-static int is_hltb_already_running(int port) {
+static int load_configured_port(void) {
+    FILE *f = fopen(PORT_CONFIG_PATH, "r");
+    int port = PS5_HLTB_PORT;
+
+    if(f) {
+        int val = 0;
+        if(fscanf(f, "%d", &val) == 1 && val >= 1024 && val <= 65535) {
+            port = val;
+        }
+        fclose(f);
+    }
+    return port;
+}
+
+static int save_configured_port(int port) {
+    FILE *f = fopen(PORT_CONFIG_PATH, "w");
+    if(!f) {
+        return -1;
+    }
+    fprintf(f, "%d\n", port);
+    fclose(f);
+    return 0;
+}
+
+static int load_auto_browser(void) {
+    FILE *f = fopen(AUTO_BROWSER_CONFIG_PATH, "r");
+    int enabled = 1;
+
+    if(f) {
+        int val = 1;
+        if(fscanf(f, "%d", &val) == 1) {
+            enabled = val ? 1 : 0;
+        }
+        fclose(f);
+    }
+    return enabled;
+}
+
+static int save_auto_browser(int enabled) {
+    FILE *f = fopen(AUTO_BROWSER_CONFIG_PATH, "w");
+    if(!f) {
+        return -1;
+    }
+    fprintf(f, "%d\n", enabled ? 1 : 0);
+    fclose(f);
+    return 0;
+}
+
+static int probe_port(int port) {
     int sock;
     struct sockaddr_in addr;
     struct timeval tv;
@@ -819,7 +982,7 @@ static int is_hltb_already_running(int port) {
 
     sock = socket(AF_INET, SOCK_STREAM, 0);
     if(sock < 0) {
-        return 0;
+        return PORT_FREE;
     }
 
     memset(&addr, 0, sizeof addr);
@@ -835,62 +998,86 @@ static int is_hltb_already_running(int port) {
     res = connect(sock, (struct sockaddr *)&addr, sizeof addr);
     if(res == 0) {
         const char probe[] = "GET /api/info HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n";
+        char buf[1024];
+        size_t total = 0;
+        ssize_t n;
+
         (void)write(sock, probe, sizeof(probe) - 1);
+        while(total + 1 < sizeof buf) {
+            n = recv(sock, buf + total, sizeof buf - 1 - total, 0);
+            if(n <= 0) {
+                break;
+            }
+            total += (size_t)n;
+        }
+        buf[total] = '\0';
         close(sock);
-        return 1;
+
+        if(strstr(buf, "\"name\":\"" PS5_HLTB_APP_NAME "\"") != NULL) {
+            return PORT_IS_HLTB;
+        }
+        return PORT_IN_USE_OTHER;
     }
 
     close(sock);
-    return 0;
-}
-
-static int check_pid_file(void) {
-    FILE *f = fopen("/data/ps5_hltb.pid", "r");
-    if(!f) {
-        return 0;
-    }
-    int pid = 0;
-    if(fscanf(f, "%d", &pid) == 1 && pid > 1 && pid != (int)getpid()) {
-        fclose(f);
-        if(kill((pid_t)pid, 0) == 0) {
-            return pid;
-        }
-        unlink("/data/ps5_hltb.pid");
-        return 0;
-    }
-    fclose(f);
-    return 0;
-}
-
-static void write_pid_file(void) {
-    FILE *f = fopen("/data/ps5_hltb.pid", "w");
-    if(f) {
-        fprintf(f, "%d\n", (int)getpid());
-        fclose(f);
-    }
+    return PORT_FREE;
 }
 
 int main(void) {
     context_t ctx;
+    int configured_port;
     int listen_fd = -1;
-    int attempt;
+    int offset;
 
     /* Prevent signal drops (e.g. SIGHUP on network disconnect) from killing the payload */
     signal(SIGPIPE, SIG_IGN);
     signal(SIGHUP, SIG_IGN);
 
+    configured_port = load_configured_port();
     ctx.database_path = APP_DB_PATH;
     ctx.hltb_database_path = HLTB_DB_PATH;
-    ctx.port = PS5_HLTB_PORT;
+    ctx.port = configured_port;
+    ctx.auto_browser = load_auto_browser();
+    ctx.listen_fd = -1;
+    ctx.rebind_requested = 0;
     ctx.firmware_version = kernel_get_fw_version();
 
-    /* Check if an instance of PS5-HLTB is already active */
-    if(is_hltb_already_running(ctx.port) || check_pid_file() > 0) {
-        klog_printf("[PS5-HLTB] PS5-HLTB is already running on port %d (PID %d exiting)\n",
-                    ctx.port, (int)getpid());
-        ps5_notify("PS5-HLTB is already running\nOpening browser...");
-        launch_ps5_browser(ctx.port);
-        return 0;
+    /* Probe configured port and fallback range:
+     * - If PS5-HLTB is already running on any of them, open browser and exit.
+     * - If another payload holds the port, move to the next free port. */
+    for(offset = 0; offset < PORT_FALLBACK_MAX; offset++) {
+        int candidate = configured_port + offset;
+        int state;
+
+        if(candidate > 65535) {
+            break;
+        }
+        state = probe_port(candidate);
+        if(state == PORT_IS_HLTB) {
+            klog_printf("[PS5-HLTB] PS5-HLTB is already running on port %d (PID %d exiting)\n",
+                        candidate, (int)getpid());
+            ps5_notify("PS5-HLTB is already running\nOpening browser...");
+            launch_ps5_browser(candidate);
+            return 0;
+        }
+        if(state == PORT_IN_USE_OTHER) {
+            klog_printf("[PS5-HLTB] Port %d in use by another app, trying next port...\n",
+                        candidate);
+            continue;
+        }
+        listen_fd = server_start(candidate);
+        if(listen_fd >= 0) {
+            ctx.port = candidate;
+            ctx.listen_fd = listen_fd;
+            break;
+        }
+        klog_printf("[PS5-HLTB] Could not bind port %d, trying next port...\n", candidate);
+    }
+
+    if(listen_fd < 0) {
+        klog_printf("[PS5-HLTB] Failed to find a free port starting at %d\n", configured_port);
+        ps5_notify("PS5-HLTB: No free port available\nstarting from %d", configured_port);
+        return 1;
     }
 
     /* Name shown in the running-process list (see config.h). */
@@ -904,41 +1091,46 @@ int main(void) {
     games_set_excluded(EXCLUDED_TITLES,
                        sizeof EXCLUDED_TITLES / sizeof EXCLUDED_TITLES[0]);
 
-    for(attempt = 0; attempt < 3; attempt++) {
-        listen_fd = server_start(ctx.port);
-        if(listen_fd >= 0) {
-            break;
-        }
-        usleep(200000);
-    }
-    if(listen_fd < 0) {
-        klog_printf("[PS5-HLTB] Port %d still busy; another instance is running. Opening browser\n",
-                    ctx.port);
-        ps5_notify("PS5-HLTB is already running\nOpening browser...");
-        launch_ps5_browser(ctx.port);
-        return 0;
-    }
-
-    write_pid_file();
-
     klog_printf("[PS5-HLTB] HTTP server listening on port %d (fd=%d)\n",
                 ctx.port, listen_fd);
 
-    ps5_notify("PS5-HLTB %s\nReady on port %d", PAYLOAD_VERSION, ctx.port);
+    if(ctx.port != configured_port) {
+        ps5_notify("PS5-HLTB %s\nPort %d busy, using %d",
+                   PAYLOAD_VERSION, configured_port, ctx.port);
+    } else {
+        ps5_notify("PS5-HLTB %s\nReady on port %d", PAYLOAD_VERSION, ctx.port);
+    }
 
     /* Automatically sync selected HLTB games on PS5 ELF startup and in background */
     hltb_start_auto_sync_thread(ctx.database_path, ctx.hltb_database_path);
 
-    launch_ps5_browser(ctx.port);
+    if(ctx.auto_browser) {
+        launch_ps5_browser(ctx.port);
+    } else {
+        klog_printf("[PS5-HLTB] Silent launch enabled; skipping auto browser open\n");
+    }
 
-    /* Main server loop with automatic recovery across Rest Mode / network drops */
+    /* Main server loop with live port rebind and automatic recovery across Rest Mode */
     for(;;) {
-        server_run(listen_fd, handle_request, &ctx);
+        server_run(ctx.listen_fd, handle_request, &ctx);
+
+        if(ctx.rebind_requested) {
+            ctx.rebind_requested = 0;
+            klog_printf("[PS5-HLTB] Rebinding HTTP server to port %d...\n", ctx.port);
+            while((listen_fd = server_start(ctx.port)) < 0) {
+                usleep(200000);
+            }
+            ctx.listen_fd = listen_fd;
+            klog_printf("[PS5-HLTB] HTTP server rebound on port %d (fd=%d)\n",
+                        ctx.port, listen_fd);
+            ps5_notify("PS5-HLTB\nPort changed to %d", ctx.port);
+            continue;
+        }
 
         klog_printf("[PS5-HLTB] Server loop interrupted (errno=%d), recovering from rest mode...\n", errno);
-        if(listen_fd >= 0) {
-            close(listen_fd);
-            listen_fd = -1;
+        if(ctx.listen_fd >= 0) {
+            close(ctx.listen_fd);
+            ctx.listen_fd = -1;
         }
 
         /* Wait for PS5 network stack to wake up and stabilize after Rest Mode */
@@ -947,6 +1139,7 @@ int main(void) {
         while((listen_fd = server_start(ctx.port)) < 0) {
             sleep(2);
         }
+        ctx.listen_fd = listen_fd;
 
         klog_printf("[PS5-HLTB] HTTP server recovered on port %d (fd=%d)\n",
                     ctx.port, listen_fd);

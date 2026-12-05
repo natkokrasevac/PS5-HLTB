@@ -163,6 +163,14 @@ button.pill svg { width: .95rem; height: .95rem; margin-right: .38rem; color: va
 .side-shortcut-desc { margin-top: .32rem; font-size: .69rem; color: var(--muted); line-height: 1.25; }
 .shortcut-rm-btn { margin-top: .3rem; background: transparent; border: 0; padding: .15rem .35rem; color: var(--muted); font-size: .68rem; text-decoration: underline; cursor: pointer; transition: color .12s; }
 .shortcut-rm-btn:hover { color: #ff6b6b; }
+/* sidebar server port setting */
+.side-port { display: flex; flex-direction: column; align-items: center; text-align: center; margin-top: .4rem; padding: .5rem .6rem; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); box-sizing: border-box; }
+.side-port-row { display: flex; align-items: center; gap: .35rem; width: 100%; }
+.side-port-input { flex: 1; min-width: 0; padding: .35rem .5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font-size: .8rem; font-family: ui-monospace, monospace; text-align: center; }
+.side-port-btn { padding: .36rem .65rem; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface); color: var(--fg); font-size: .78rem; font-weight: 700; cursor: pointer; transition: background .12s, border-color .12s; }
+.side-port-btn:hover { border-color: var(--accent); color: var(--accent); }
+.side-port-btn:disabled { opacity: .55; pointer-events: none; }
+.side-port-msg { margin-top: .28rem; font-size: .69rem; color: var(--muted); min-height: .9rem; }
 
 /* time format segmented control */
 .seg { display: inline-flex; margin-right: .624rem; padding: .18rem; background: var(--seg-bg); border: 1px solid var(--seg-line); border-radius: 999px; }
@@ -1422,6 +1430,17 @@ input[type=number] { -moz-appearance: textfield; }
             </button>
             <div class="side-shortcut-desc" id="shortcutDesc">Open dashboard directly from PS5 home screen</div>
             <button class="shortcut-rm-btn" id="btnShortcutRemove" type="button" style="display:none">Remove Shortcut</button>
+          </div>
+          <div class="side-port" id="sidePort">
+            <div class="side-shortcut-head">
+              <span>Server Settings</span>
+            </div>
+            <div class="side-port-row">
+              <input class="side-port-input" id="portInput" type="number" min="1024" max="65535" value="7788" aria-label="Server Port">
+              <button class="side-port-btn" id="btnPortSave" type="button">Change</button>
+            </div>
+            <button class="side-port-btn" id="btnAutoBrowser" type="button" style="width:100%;margin-top:.4rem">Auto-Open Browser: ON</button>
+            <div class="side-port-msg" id="portMsg"></div>
           </div>
         </div>
       </div>
@@ -4318,6 +4337,8 @@ input[type=number] { -moz-appearance: textfield; }
         var hostPort = d.ip + ':' + d.port;
         if ($('addr')) { $('addr').textContent = hostPort; }
         if ($('sideAddr')) { $('sideAddr').textContent = hostPort; }
+        if ($('portInput')) { $('portInput').value = d.port; }
+        if (typeof d.autoBrowser === 'boolean') { setAutoBrowserUI(d.autoBrowser); }
         serverUrl = 'http://' + hostPort;
         renderSideAccess();
         refreshShortcutStatus();
@@ -4334,6 +4355,81 @@ input[type=number] { -moz-appearance: textfield; }
         load();
         startSyncWatcher();
       });
+  }
+
+  /* ---------- Server port setting ---------- */
+  function onPortSave() {
+    var inp = $('portInput');
+    var btn = $('btnPortSave');
+    var msg = $('portMsg');
+    if (!inp || !btn) { return; }
+    var p = parseInt(inp.value, 10);
+    if (isNaN(p) || p < 1024 || p > 65535) {
+      if (msg) { msg.textContent = 'Port must be 1024–65535'; }
+      return;
+    }
+    btn.disabled = true;
+    if (msg) { msg.textContent = 'Updating port...'; }
+    var headers = {};
+    headers[csrfName] = '1';
+    fetch('/api/config/port?port=' + encodeURIComponent(p), { method: 'POST', headers: headers })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, data: j }; }); })
+      .then(function (res) {
+        if (!res.ok) {
+          if (msg) { msg.textContent = (res.data && res.data.error) || 'Failed to change port'; }
+          btn.disabled = false;
+          return;
+        }
+        if (res.data && res.data.changed) {
+          if (msg) { msg.textContent = 'Switching to port ' + p + '...'; }
+          var target = location.protocol + '//' + location.hostname + ':' + p + '/';
+          setTimeout(function () { location.href = target; }, 700);
+        } else {
+          if (msg) { msg.textContent = 'Saved (port ' + p + ')'; }
+          btn.disabled = false;
+        }
+      })
+      .catch(function () {
+        if (msg) { msg.textContent = 'Request failed'; }
+        btn.disabled = false;
+      });
+  }
+
+  var autoBrowserEnabled = true;
+  function setAutoBrowserUI(enabled) {
+    autoBrowserEnabled = !!enabled;
+    var btn = $('btnAutoBrowser');
+    if (btn) {
+      btn.textContent = autoBrowserEnabled ? 'Auto-Open Browser: ON' : 'Silent Launch: ON';
+    }
+  }
+
+  function onAutoBrowserToggle() {
+    var btn = $('btnAutoBrowser');
+    var msg = $('portMsg');
+    if (!btn) { return; }
+    var next = !autoBrowserEnabled;
+    btn.disabled = true;
+    var headers = {};
+    headers[csrfName] = '1';
+    fetch('/api/config/browser?auto=' + (next ? '1' : '0'), { method: 'POST', headers: headers })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, data: j }; }); })
+      .then(function (res) {
+        if (res.ok) {
+          setAutoBrowserUI(res.data && res.data.autoBrowser);
+          if (msg) {
+            msg.textContent = autoBrowserEnabled
+              ? 'Browser will open on payload load'
+              : 'Silent launch: no auto browser on load';
+          }
+        } else if (msg) {
+          msg.textContent = (res.data && res.data.error) || 'Failed to update setting';
+        }
+      })
+      .catch(function () {
+        if (msg) { msg.textContent = 'Request failed'; }
+      })
+      .finally(function () { btn.disabled = false; });
   }
 
   /* ---------- PS5 Media tab shortcut ---------- */
@@ -4732,6 +4828,8 @@ input[type=number] { -moz-appearance: textfield; }
   }
 
   if ($('btnShortcutAction')) { $('btnShortcutAction').onclick = onShortcutClick; }
+  if ($('btnPortSave')) { $('btnPortSave').onclick = onPortSave; }
+  if ($('btnAutoBrowser')) { $('btnAutoBrowser').onclick = onAutoBrowserToggle; }
   if ($('btnShortcutRemove')) { $('btnShortcutRemove').onclick = onShortcutRemoveClick; }
 
   loadInfo();
